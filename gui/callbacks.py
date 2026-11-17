@@ -699,7 +699,9 @@ class GUIState:
             self.ui_3d_scene.set_visibility(True)
             self.spin_dialog.close()  # If open
             ui.notify(
-                'Failed to generate 3D model correctly. Try different parameter values',
+                '3D draping requires GarmentCode’s Warp simulator. You can still edit and download 2D patterns.'
+                if isinstance(e, ModuleNotFoundError) and (e.name or '').split('.')[0] == 'warp'
+                else 'Failed to generate 3D model correctly. Try different parameter values',
                 type='negative',
                 close_button=True,
                 position='center'
