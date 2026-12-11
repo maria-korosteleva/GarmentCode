@@ -1,0 +1,21 @@
+design:
+  meta:
+    upper: {v: Shirt}
+    wb: {v: null}
+    bottom: {v: null}
+  shirt:
+    open_front: {v: true}
+    length: {v: 2.30}
+    width: {v: 1.22}
+    flare: {v: 1.22}
+  collar:
+    f_collar: {v: VNeckHalf}
+    fc_depth: {v: 0.52}
+    component:
+      style: {v: null}
+  sleeve:
+    sleeveless: {v: false}
+    length: {v: 0.83}
+    connecting_width: {v: 0.42}
+    end_width: {v: 1.12}
+    sleeve_angle: {v: 41}

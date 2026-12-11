@@ -53,11 +53,12 @@ def ArmholeAngle(incl, width, angle, incl_coeff=0.2, w_coeff=0.2,
     return edges, sleeve_edges
 
 
-def ArmholeCurve(incl, width, angle, bottom_angle_mix=0, invert=True, verbose=False, **kwargs):
+def ArmholeCurve(incl, width, angle, bottom_angle_mix=0, invert=True, verbose=False,
+                 control_points=None, **kwargs):
     """ Classic sleeve opening on Cubic Bezier curves
     """
     # Curvature as parameters?
-    cps = [[0.5, 0.2], [0.8, 0.35]]
+    cps = control_points if control_points is not None else [[0.5, 0.2], [0.8, 0.35]]
     edge = pyg.CurveEdge([incl, width], [0, 0], cps)
     edge_as_seq = pyg.EdgeSequence(edge.reverse())
 
@@ -195,6 +196,10 @@ class SleevePanel(pyg.Panel):
         return self.interfaces['bottom'].edges.length()
 
 
+# Optional matched armhole and sleeve-panel pairs for sewn sleeves.
+SLEEVE_PROFILES = {}
+
+
 class Sleeve(pyg.Component):
     """Trying to do a proper sleeve"""
     def __init__(self, tag, body, design, front_w, back_w): 
@@ -226,7 +231,10 @@ class Sleeve(pyg.Component):
         # --- Define sleeve opening shapes ----
         # NOTE: Non-trad armholes only for sleeveless styles due to 
         # unclear inversion and stitching errors (see below)
-        armhole = globals()[design['armhole_shape']['v']] if design['sleeveless']['v'] else ArmholeCurve
+        profile = design['armhole_shape']['v']
+        armhole, panel_class = SLEEVE_PROFILES.get(profile, (ArmholeCurve, SleevePanel))
+        if design['sleeveless']['v'] and profile not in SLEEVE_PROFILES:
+            armhole = globals()[profile]
         front_project, front_opening = armhole(
             front_w - sleeve_balance,
             connecting_width, 
@@ -235,6 +243,7 @@ class Sleeve(pyg.Component):
             w_coeff=smoothing_coeff, 
             invert=not design['sleeveless']['v'],
             bottom_angle_mix=design['opening_dir_mix']['v'],
+            side='front',
             verbose=self.verbose
         )
         back_project, back_opening = armhole(
@@ -244,7 +253,8 @@ class Sleeve(pyg.Component):
             incl_coeff=smoothing_coeff, 
             w_coeff=smoothing_coeff,
             invert=not design['sleeveless']['v'],
-            bottom_angle_mix=design['opening_dir_mix']['v']
+            bottom_angle_mix=design['opening_dir_mix']['v'],
+            side='back',
         )
         
         self.interfaces = {
@@ -267,11 +277,11 @@ class Sleeve(pyg.Component):
         cuff_len_adj = self._cuff_len_adj()
 
         # ----- Get sleeve panels -------
-        self.f_sleeve = SleevePanel(
+        self.f_sleeve = panel_class(
             f'{tag}_sleeve_f', body, design, front_opening,
             length_shift=-cuff_len_adj
             ).translate_by([0, 0, 15])
-        self.b_sleeve = SleevePanel(
+        self.b_sleeve = panel_class(
             f'{tag}_sleeve_b', body, design, back_opening,
             length_shift=-cuff_len_adj
             ).translate_by([0, 0, -15])

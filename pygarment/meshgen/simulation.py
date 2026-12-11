@@ -97,7 +97,7 @@ def _run_frame_with_timeout(garment, frame_timeout, frame_num):
             else:
                 garment.run_frame()
 
-        elif platform.system() in ["Linux", "OSX"]:
+        elif platform.system() in ["Linux", "Darwin"]:
             """https://code-maven.com/python-timeout"""
 
             def alarm_handler(signum, frame):
@@ -164,7 +164,8 @@ def run_sim(
         cloth_name, props, paths: PathCofig, 
         save_v_norms=False, store_usd=False, 
         optimize_storage=False,
-        verbose=False): 
+        verbose=False,
+        *, render_stills=True, inspect_partial=False):
     """Initialize and run the simulation
     !! Important !! 
         'store_usd' parameter slows down the simulation to CPU rates because of required CPU-GPU copies and file writes. Use only for debugging
@@ -177,6 +178,7 @@ def run_sim(
     config = SimConfig(sim_props['config'])   # Why separate class at all? 
     garment = Cloth(cloth_name, config, paths, caching=store_usd)
 
+    inspect_result = False
     try:
         print("Simulation..")
         sim_frame_sequence(garment, config, store_usd, verbose=verbose)
@@ -184,9 +186,11 @@ def run_sim(
     except FrameTimeOutError:
         print(f"FrameTimeOutError at frame {garment.frame}")
         props.add_fail('sim', 'frame_timeout', cloth_name)
+        inspect_result = inspect_partial and garment.frame > 0
     except SimTimeOutError:
         print("SimTimeOutError")
         props.add_fail('sim', 'simulation_timeout', cloth_name)
+        inspect_result = inspect_partial
     except SimulationError:
         print("Simulation failed")
         props.add_fail('sim', 'gt_edges_creation', cloth_name)
@@ -204,6 +208,7 @@ def run_sim(
         traceback.print_exc()
         props.add_fail('sim', 'crashes', cloth_name)
     else:  # Other quality checks
+        inspect_result = True
         if garment.frame == config.max_sim_steps - 1:
             _, non_st_count = garment.is_static()
             print('\nFailed to achieve static equilibrium for {} with {} non-static vertices out of {}'.format(
@@ -213,6 +218,7 @@ def run_sim(
         if time.time() - start_time < 0.5:  # 0.5 sec  -- finished suspiciously fast
             props.add_fail('sim', 'fast_finish', cloth_name)
 
+    if inspect_result:
         # 3D penetrations
         num_body_collisions = garment.count_body_intersections()
         print("BODY CLOTH INTERSECTIONS: ", num_body_collisions)
@@ -242,12 +248,12 @@ def run_sim(
 
     garment.save_frame(save_v_norms=save_v_norms) #saving after stats
 
-    # Render images
-    s_time = time.time()
-    render_images(paths, garment.v_body, garment.f_body, render_props['config'])
-    render_image_time = time.time() - s_time
-    render_props['stats']['render_time'][cloth_name] = render_image_time  
-    print(f"Rendering {cloth_name} took {render_image_time}s")
+    if render_stills:
+        s_time = time.time()
+        render_images(paths, garment.v_body, garment.f_body, render_props['config'])
+        render_image_time = time.time() - s_time
+        render_props['stats']['render_time'][cloth_name] = render_image_time
+        print(f"Rendering {cloth_name} took {render_image_time}s")
 
     if optimize_storage:
         optimize_garment_storage(paths)

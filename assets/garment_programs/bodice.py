@@ -440,8 +440,13 @@ class Shirt(pyg.Component):
             design['left'] if design['left']['enable_asym']['v'] else design, 
             fitted=fitted).mirror()
 
-        self.stitching_rules.append((self.right.interfaces['front_in'],
-                                     self.left.interfaces['front_in']))
+        if design['shirt'].get('open_front', {}).get('v', False):
+            # Give the unsewn edges some clearance in the initial box mesh.
+            self.right.ftorso.translate_by([-1.5, 0, 0])
+            self.left.ftorso.translate_by([1.5, 0, 0])
+        else:
+            self.stitching_rules.append((self.right.interfaces['front_in'],
+                                         self.left.interfaces['front_in']))
         self.stitching_rules.append((self.right.interfaces['back_in'],
                                      self.left.interfaces['back_in']))
 

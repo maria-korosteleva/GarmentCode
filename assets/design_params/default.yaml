@@ -46,6 +46,13 @@ design:
       type: float
       default_prob: 0.5
   shirt:
+    open_front:
+      v: false
+      range:
+      - true
+      - false
+      type: bool
+      default_prob: 1.0
     strapless:
       v: false
       range:

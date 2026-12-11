@@ -1,8 +1,10 @@
 """Routines for processing UV coordinated for garments and generating texture maps"""
 import numpy as np
 import igl
-import matplotlib.pyplot as plt
 import matplotlib
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
+from matplotlib.image import imread
 from pathlib import Path
 
 # SECTION UV islands texture creation 
@@ -160,8 +162,10 @@ def create_UV_island_texture(
     n_components = len(boundary_uv_to_draw)
 
     # Figure size
-    fig, ax = plt.subplots()
-    fig.set_size_inches(width / 100, height / 100)  # width & height are usually given in cm
+    # Width and height are usually given in centimeters.
+    fig = Figure(figsize=(width / 100, height / 100))
+    FigureCanvasAgg(fig)
+    ax = fig.subplots()
 
     # Colors
     shift = 0.17
@@ -172,7 +176,7 @@ def create_UV_island_texture(
     # Background -- garment style
     if background_img_path is not None:
         back_crop_scale = background_resolution
-        back_img = plt.imread(background_img_path)
+        back_img = imread(background_img_path)
         ax.imshow(
             back_img[:int(width * back_crop_scale), :int(height * back_crop_scale), :], 
             extent=[0, width, 0, height], 
@@ -190,7 +194,7 @@ def create_UV_island_texture(
         color = list(color_sample[i])
         color[-1] = color_alpha   # Alpha - transparency for blending with backround
 
-        plt.fill(polygon_x, polygon_y, 
+        ax.fill(polygon_x, polygon_y,
                  color=color, 
                  edgecolor=boundary_color, linestyle='-', linewidth=boundary_width / 2  # Boundary stylings
         )
@@ -202,13 +206,11 @@ def create_UV_island_texture(
     ax.set_ylim([0, height])
 
     # Hide the axis
-    plt.axis('off')
+    ax.axis('off')
 
     # Save image
-    plt.savefig(texture_image_path, dpi=dpi, bbox_inches='tight', pad_inches=0, transparent=preserve_alpha)
+    fig.savefig(texture_image_path, dpi=dpi, bbox_inches='tight', pad_inches=0, transparent=preserve_alpha)
 
-    # Cleanup
-    plt.close()
 
 # !SECTION
 

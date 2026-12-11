@@ -65,7 +65,12 @@ class PathCofig:
 
         self.in_body_obj = self.bodies_path / f'{self._body_name}.obj'
         self.in_g_spec = self.input / f'{self.in_tag}_specification.json'
-        self.body_seg = Path(self._system['bodies_default_path']) / ('ggg_body_segmentation.json' if not self.use_smpl_seg else 'smpl_vert_segmentation.json')
+        body_segmentation = self.in_body_obj.with_suffix('.segmentation.json')
+        if body_segmentation.is_file():
+            self.body_seg = body_segmentation
+        else:
+            default_segmentation = 'smpl_vert_segmentation.json' if self.use_smpl_seg else 'ggg_body_segmentation.json'
+            self.body_seg = Path(self._system['bodies_default_path']) / default_segmentation
         self.in_design_params = self.input / 'design_params.yaml'
 
     def _update_boxmesh_paths(self):

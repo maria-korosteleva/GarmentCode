@@ -1,11 +1,10 @@
 from pathlib import Path
-import time
+import sys
 import yaml
 import shutil 
 import string
 import random
 import trimesh
-from copy import deepcopy
 from typing import Optional
 
 # Custom 
@@ -15,6 +14,11 @@ import pygarment as pyg
 import pygarment.data_config as data_config
 
 verbose = False
+DEFAULT_BODY_NAME = "mpfb_male"
+DRAPE_BODIES = {
+    "mpfb_male": "MPFB male",
+    "mean_all": "Stock mannequin",
+}
 
 def _id_generator(size=10, chars=string.ascii_uppercase + string.digits):
         """Generate a random string of a given size, see
@@ -29,17 +33,16 @@ class GUIPattern:
 
         # Paths setup
         self.save_path_root = Path.cwd() / 'tmp_gui' / 'downloads'  
-        self.tmp_path_root = Path.cwd() / 'tmp_gui' / 'display'
         self.save_path = self.save_path_root / self.id
-        self.svg_filename = None
+        self.pattern_preview = None
         self.saved_garment_archive = ''
         self.saved_garment_folder = ''
-        self.tmp_path = self.tmp_path_root / self.id 
         self.paths_3d = None
+        self.draped_pattern = None
+        self.drape_status = ""
 
         # create paths
         self.save_path.mkdir(parents=True, exist_ok=True)
-        self.tmp_path.mkdir(parents=True, exist_ok=True)
 
         self.body_params = None
         self.design_params = {}
@@ -48,10 +51,7 @@ class GUIPattern:
 
         self.body_file = None
         self.design_file = None
-        self._load_body_file(
-            Path.cwd() / 'assets/bodies/mean_all.yaml'
-        )
-        self.default_body_params = deepcopy(self.body_params)
+        self.load_body_preset(DEFAULT_BODY_NAME)
         self._load_design_file(
             Path.cwd() / 'assets/design_params/default.yaml'
         )
@@ -66,11 +66,13 @@ class GUIPattern:
         """Clean up tmp files after the session"""
         self.clear_previous_download()
         shutil.rmtree(self.save_path)
-        shutil.rmtree(self.tmp_path)
 
-    def _load_body_file(self, path):
-        self.body_file = path
-        self.body_params = BodyParameters(path)
+    def load_body_preset(self, body_name):
+        self.body_file = Path('assets/bodies') / f'{body_name}.yaml'
+        if self.body_params is None:
+            self.body_params = BodyParameters(self.body_file)
+        else:
+            self.body_params.load(self.body_file)
 
     def _load_design_file(self, path):
         self.design_file = path
@@ -85,9 +87,6 @@ class GUIPattern:
 
         # Update param sampler
         self.design_sampler.load(path)
-
-    def svg_path(self):
-        return self.tmp_path / self.svg_filename
 
     def set_new_design(self, design):
         self._nested_sync(design, self.design_params)
@@ -148,36 +147,16 @@ class GUIPattern:
                 self._nested_sync(self.design_params[k], self.design_params['left'][k])
 
     def _view_serialize(self):
-        """Save a sewing pattern svg representation to tmp folder be used
-        for display"""
-
-        # Get the flat representation
+        """Build the SVG and its bounds for the sewing-pattern canvas."""
         pattern = self.sew_pattern.assembly()
-
-        # Clear up the folder from previous version -- it's not needed any more
-        self.clear_previous_svg()
         try:
-            self.svg_filename = f'pattern_{time.time()}.svg'
-            dwg = pattern.get_svg(self.tmp_path / self.svg_filename, 
-                                  with_text=False, 
-                                  view_ids=False,
-                                  flat=False,
-                                  margin=0
-            )
-            dwg.save()
-
-            self.svg_bbox_size = pattern.svg_bbox_size
-            self.svg_bbox = pattern.svg_bbox
+            drawing = pattern.get_svg('pattern.svg', with_text=False, view_ids=False, flat=False, margin=0)
         except pyg.EmptyPatternError:
-            self.svg_filename = ''
-    
+            self.pattern_preview = None
+        else:
+            self.pattern_preview = (drawing.tostring(), pattern.svg_bbox_size, pattern.svg_bbox)
+
     # Cleaning
-    def clear_previous_svg(self):
-        """Clear previous svg display file"""
-        if self.svg_filename:
-            (self.tmp_path / self.svg_filename).unlink()
-            self.svg_filename = ''
-    
     def clear_previous_download(self):
         """Clear previous download package display file"""
         if self.saved_garment_folder:
@@ -188,14 +167,20 @@ class GUIPattern:
             self.saved_garment_archive = ''
 
     def clear_3d(self):
+        self.is_in_3D = False
+        self.draped_pattern = None
+        self.drape_status = ""
         if self.paths_3d is not None:
             shutil.rmtree(self.paths_3d.out_el)
             self.paths_3d = None
 
     # 3D
-    def drape_3d(self):
-        """Run the draping of the current frame"""
+    def drape_3d(self, body_name=DEFAULT_BODY_NAME):
+        """Drape the current design on the selected body."""
+        if body_name not in DRAPE_BODIES:
+            raise ValueError(f'Unknown drape body: {body_name}')
 
+        self.clear_3d()
         from pygarment.meshgen.boxmeshgen import BoxMesh
         from pygarment.meshgen.simulation import run_sim
         from pygarment.meshgen.sim_config import PathCofig
@@ -205,11 +190,10 @@ class GUIPattern:
         props.set_section_stats('sim', fails={}, sim_time={}, spf={}, fin_frame={}, body_collisions={}, self_collisions={})
         props.set_section_stats('render', render_time={})
 
-        # Force the design to be fitted to mean body shape 
-        # TODOLOW Support body shape estimation from measurements
-
+        # Draft against the measurements of the selected collision body.
+        body = BodyParameters(Path('assets/bodies') / f'{body_name}.yaml')
         def_sew_pattern = MetaGarment(
-            'Configured_design', self.default_body_params, self.design_params)
+            'Configured_design', body, self.design_params)
 
         # Save the pattern
         pattern_folder = self.save(False, save_pattern=def_sew_pattern)
@@ -220,7 +204,7 @@ class GUIPattern:
             out_path=self.save_path,
             in_name=def_sew_pattern.name,
             out_name=f'{self.sew_pattern.name}_3D',
-            body_name='mean_all',  
+            body_name=body_name,
             smpl_body=False,   # NOTE: depends on chosen body model
             add_timestamp=False
         )
@@ -239,8 +223,28 @@ class GUIPattern:
             save_v_norms=False,
             store_usd=False,  # NOTE: False for fast simulation!, 
             optimize_storage=False,
-            verbose=False
+            verbose=False,
+            # The macOS OpenGL renderer must run on the main thread.
+            render_stills=sys.platform != "darwin",
+            inspect_partial=True,
         )
+
+        stats = props['sim']['stats']
+        name = garment_box_mesh.name
+        failures = {reason for reason, garments in stats['fails'].items() if name in garments}
+        if failures & {'gt_edges_creation', 'crashes', 'fast_finish'}:
+            raise RuntimeError('Drape simulation failed. See the terminal for details.')
+
+        issues = []
+        if failures & {'simulation_timeout', 'frame_timeout'}:
+            issues.append('time limit reached')
+        elif 'static_equilibrium' in failures:
+            issues.append('cloth still moving at the frame limit')
+        if count := stats['body_collisions'].get(name, 0):
+            issues.append(f'body clipping detected ({count} intersections)')
+        if 'cloth_self_intersection' in failures:
+            issues.append('cloth self-intersections detected')
+        self.drape_status = 'Incomplete drape. ' + '. '.join(issues) + '.' if issues else ''
 
         # Convert to displayable element
         mesh = trimesh.load_mesh(paths.g_sim)
@@ -253,6 +257,7 @@ class GUIPattern:
         mesh.export(paths.g_sim_glb)
 
         self.paths_3d = paths
+        self.draped_pattern = def_sew_pattern
         self.is_in_3D = True
 
         return paths.out_el, paths.g_sim_glb.name
@@ -316,7 +321,7 @@ class GUIPattern:
 
         # Save current pattern
         if save_pattern is None:
-            save_pattern = self.sew_pattern
+            save_pattern = self.draped_pattern if self.is_in_3D else self.sew_pattern
 
         pattern = save_pattern.assembly()
 
@@ -330,7 +335,7 @@ class GUIPattern:
         )
 
         self.saved_garment_folder = Path(self.saved_garment_folder)
-        self.body_params.save(self.saved_garment_folder)
+        save_pattern.body.save(self.saved_garment_folder)
 
         with open(self.saved_garment_folder / 'design_params.yaml', 'w') as f:
             yaml.dump(

@@ -54,7 +54,7 @@ class Cloth:
             (config.global_damping_factor, config.global_damping_effective_velocity, config.global_max_velocity))
         self.model.particle_max_velocity = config.global_max_velocity
         
-        self.model.ground = config.ground  
+        self.model.ground = config.ground or self.waist_aligned
 
         self.model.global_collision_filter = config.enable_global_collision_filter
         self.model.cloth_reference_drag = self.enable_cloth_reference_drag
@@ -90,7 +90,7 @@ class Cloth:
             self.create_graph()
 
         self.last_verts = None
-        self.current_verts = wp.array.numpy(self.state_0.particle_q)
+        self.current_verts = self._snapshot_positions()
 
     def build_stage(self, config):
 
@@ -118,7 +118,6 @@ class Cloth:
         cloth_vertices = cloth_vertices * self.c_scale
         if self.shift_y:
             cloth_vertices[:, 1] = cloth_vertices[:, 1] + self.shift_y
-        self.v_cloth_init = cloth_vertices
         self.f_cloth = cloth_faces
 
         #Load ground truth stitching lengths
@@ -155,6 +154,15 @@ class Cloth:
             spring_ke=config.spring_ke,
             spring_kd=config.spring_kd,
         )
+
+        # Set initial positions after Warp records the original seam and cloth lengths.
+        positioned = self._position_sleeves(cloth_vertices, cloth_faces, cloth_seg_dict)
+        positioned, self.waist_aligned = self._position_waist(
+            positioned, cloth_faces, cloth_seg_dict)
+        if positioned is not cloth_vertices:
+            cloth_vertices = positioned
+            builder.particle_q[:] = [tuple(point) for point in cloth_vertices]
+        self.v_cloth_init = cloth_vertices
 
         # ------------ Add a body -----------      
         if self.enable_body_smoothing:
@@ -263,6 +271,84 @@ class Cloth:
         # ------- Finalize --------------
         self.model: wp.sim.Model = builder.finalize(device = self.device) #data is transferred to warp tensors, object used in simulation
 
+    def _position_sleeves(self, vertices, faces, segmentation):
+        """Bend the initial sleeve and cuff positions along the body's forearm."""
+        landmarks_path = self.body_path.with_suffix('.arm_landmarks.json')
+        if not landmarks_path.is_file():
+            return vertices
+
+        landmarks = self.read_json(landmarks_path)
+        positioned = vertices.copy()
+        panel_faces = np.asarray(faces)
+        for side, joints in landmarks.items():
+            sleeve = np.zeros(len(vertices), dtype=bool)
+            other = np.zeros_like(sleeve)
+            for panel, indices in segmentation.items():
+                if panel == 'stitch':
+                    continue
+                if panel.startswith((f'{side}_sleeve_', f'sl_{side}_')):
+                    sleeve[indices] = True
+                else:
+                    other[indices] = True
+            if not sleeve.any():
+                continue
+
+            # Include the seams shared by sleeve and cuff panels. Keep the
+            # armhole seam fixed where it is also incident to the torso.
+            sleeve[panel_faces[sleeve[panel_faces].any(axis=1)]] = True
+            sleeve[panel_faces[other[panel_faces].any(axis=1)]] = False
+
+            shoulder, elbow, wrist = np.asarray(joints) * self.b_scale
+            elbow[1] += self.shift_y
+            shoulder[1] += self.shift_y
+            wrist[1] += self.shift_y
+            upper = elbow[:2] - shoulder[:2]
+            upper /= np.linalg.norm(upper)
+            forearm = wrist - elbow
+            reach = forearm[:2] @ upper
+            progress = np.clip(((vertices[sleeve, :2] - elbow[:2]) @ upper) / reach, 0, 1)
+            # Lift the cuff by part of the planar shortening of the bent arm.
+            lift = (np.linalg.norm(forearm) - reach) * abs(upper[1]) / 2
+            positioned[sleeve, 1] += progress * lift
+            positioned[sleeve, 2] += progress * forearm[2]
+
+        return positioned
+
+    def _position_waist(self, vertices, faces, segmentation):
+        """Align a low starting waistband on the standing MPFB body."""
+        if (self.body_path.stem != 'mpfb_male' or vertices[:, 1].min() >= 0
+                or not any(name.startswith('wb_') for name in segmentation)):
+            return vertices, False
+
+        with self.paths.g_vert_labels.open() as source:
+            labels = yaml.safe_load(source)
+        waist_vertices = labels.get('lower_interface', [])
+        if not waist_vertices:
+            return vertices, False
+
+        with self.paths.in_body_mes.open() as source:
+            body = yaml.safe_load(source)['body']
+        neck_height = body['height'] - body['head_l'] + self.shift_y
+        waist_height = neck_height - body['waist_line']
+        start_height = np.median(vertices[waist_vertices, 1])
+        if start_height >= waist_height:
+            return vertices, False
+
+        collar = labels.get('left_collar', []) + labels.get('right_collar', [])
+        upper_height = np.median(vertices[collar, 1]) if collar else neck_height
+        if upper_height <= waist_height:
+            return vertices, False
+
+        weights = np.clip((upper_height - vertices[:, 1]) / (upper_height - start_height), 0, 1)
+        arm_vertices = np.zeros(len(vertices), dtype=bool)
+        for panel, indices in segmentation.items():
+            if panel.startswith(('left_sleeve_', 'right_sleeve_', 'sl_left_', 'sl_right_')):
+                arm_vertices[indices] = True
+        weights[faces[arm_vertices[faces].any(axis=1)]] = 0
+        positioned = vertices.copy()
+        positioned[:, 1] += (waist_height - start_height) * weights
+        return positioned, True
+
     def _add_attachment_labels(self, builder, config):
         with open(self.paths.in_body_mes, 'r') as file:
             body_dict = yaml.load(file, Loader=yaml.SafeLoader)['body']
@@ -344,6 +430,11 @@ class Cloth:
 
         return labels     
 
+    def _snapshot_positions(self):
+        positions = self.state_0.particle_q.numpy()
+        # CPU arrays alias the simulation buffer, which is reused next frame.
+        return positions if self.sim_use_graph else positions.copy()
+
     def _sim_frame_with_substeps(self):
         """Basic scheme for simulating a frame update"""
         
@@ -396,8 +487,7 @@ class Cloth:
 
             # Update vertices of last frame
             self.last_verts = self.current_verts
-            # NOTE Makes a copy if particle_q device is not CPU
-            self.current_verts = wp.array.numpy(self.state_0.particle_q)  
+            self.current_verts = self._snapshot_positions()
             
     def update_smooth_body_shape(self):
         body_vertices = self.body_smoothing_vertices_list.pop()

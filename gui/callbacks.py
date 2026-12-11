@@ -5,6 +5,7 @@
 import yaml
 import traceback
 from datetime import datetime
+from base64 import b64encode
 from argparse import Namespace
 import numpy as np
 import shutil
@@ -18,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 import asyncio
 
 # Custom
-from .gui_pattern import GUIPattern
+from .gui_pattern import DEFAULT_BODY_NAME, DRAPE_BODIES, GUIPattern
 
 
 icon_github = """
@@ -60,12 +61,15 @@ class GUIState:
 
         # Pattern
         self.pattern_state = GUIPattern()
+        self.drape_body_name = DEFAULT_BODY_NAME
+        self.drape_running = False
+        self.body_switching = False
 
         # Pattern display constants
         self.canvas_aspect_ratio = 1500. / 900   # Millimiter paper
         self.w_rel_body_size = 0.5  # Body size as fraction of horisontal canvas axis
         self.h_rel_body_size = 0.95
-        self.background_body_scale = 1 / 171.99   # Inverse of the mean_all body height from GGG
+        self.background_body_scale = 1 / self.pattern_state.body_params['height']
         self.background_body_canvas_center = 0.273  # Fraction of the canvas (millimiter paper)
         self.w_canvas_pad, self.h_canvas_pad = 0.011, 0.04
         self.body_outline_classes = ''   # Application of pattern&body scaling when it overflows
@@ -287,6 +291,7 @@ class GUIState:
         with ui.row():
             ui.button('Random', on_click=self.random)
             ui.button('Default', on_click=self.default)
+            ui.button('Robe', on_click=self.robe)
             ui.button('Upload', on_click=self.ui_design_dialog.open)  
     
         # Design parameters
@@ -331,6 +336,8 @@ class GUIState:
                     'Body Silhouette', value=True, 
                 ).props('dense left-label').classes('text-stone-800')
 
+                self.ui_pattern_body = self.create_body_selector()
+
                 self.ui_self_intersect = ui.label(
                     'WARNING: Garment panels are self-intersecting!'
                 ).classes('font-semibold text-purple-600 border-purple-600 border py-0 px-1.5 rounded-md') \
@@ -342,16 +349,11 @@ class GUIState:
                 # NOTE: Positioning: https://github.com/zauberzeug/nicegui/discussions/957 
                 with ui.row().classes('w-full h-full p-0 m-0 bg-transparent relative top-[0%] left-[0%]'):
                     self.body_outline_classes = 'bg-transparent h-full absolute top-[0%] left-[0%] p-0 m-0'
-                    self.ui_body_outline = ui.image(f'{self.path_static_img}/ggg_outline_mean_all.svg') \
+                    self.ui_body_outline = ui.image(self.body_outline_source()) \
                         .classes(self.body_outline_classes) 
                     switch.bind_value(self.ui_body_outline, 'visible')
-                
-                # NOTE: ui.row allows for correct classes application (e.g. no padding on svg pattern)
-                with ui.row().classes('w-full h-full p-0 m-0 bg-transparent relative'):
-                    # Automatically updates from source
-                    self.ui_pattern_display = ui.interactive_image(
-                        ''
-                    ).classes('bg-transparent p-0 m-0')                    
+
+                    self.ui_pattern_display = ui.image('').classes('bg-transparent p-0 m-0')
 
     # !SECTION
     # SECTION 3D view
@@ -397,22 +399,18 @@ class GUIState:
         camera_location = [0, -4.15, 1.25] 
         bg_color='#ffffff'
 
-        def body_visibility(value):
-            self.ui_body_3d.visible(value)
-
         with ui.row().classes('w-full p-0 m-0 justify-between items-center'):
             self.ui_body_3d_switch = ui.switch(
                 'Body Silhouette', 
                 value=True, 
-                on_change=lambda e: body_visibility(e.value) 
+                on_change=lambda e: self.ui_body_3d.visible(e.value)
             ).props('dense left-label').classes('text-stone-800')
 
-            ui.button('Drape current design', on_click=lambda: self.update_3d_scene())
+            self.ui_drape_body = self.create_body_selector()
+            self.ui_drape_button = ui.button('Drape current design', on_click=self.update_3d_scene)
 
-            ui.label(
-                'INFO: it takes a few minutes'
-            ).classes(f'font-semibold text-[{theme_colors.primary}] border-[{theme_colors.primary}] '
-                    'border py-0 px-1.5 rounded-md')
+        self.ui_drape_status = ui.label().classes('text-amber-800 self-start')
+        self.ui_drape_status.set_visibility(False)
 
         camera = self.create_camera(camera_location, y_fov)
         with ui.scene(
@@ -426,10 +424,70 @@ class GUIState:
             self.create_lights(self.ui_3d_scene, intensity=60.)
             # NOTE: texture is there, just needs a better setup
             self.ui_garment_3d = None
-            # TODOLOW Update body model to a correct shape
-            self.ui_body_3d = self.ui_3d_scene.stl(
-                    '/body/mean_all.stl' 
-                ).rotate(np.pi / 2, 0., 0.).material(color='#000000')
+            self.ui_body_3d = self.create_preview_body()
+
+    def create_body_selector(self):
+        return ui.select(
+            DRAPE_BODIES, label='Body', value=self.drape_body_name,
+            on_change=self.change_drape_body,
+        ).props('dense outlined').classes('min-w-48')
+
+    def body_outline_source(self):
+        outline = {
+            'mean_all': 'ggg_outline_mean_all.svg',
+            'mpfb_male': 'mpfb_male_outline.png',
+        }
+        return f'{self.path_static_img}/{outline[self.drape_body_name]}'
+
+    def create_preview_body(self):
+        return self.ui_3d_scene.stl(
+            f'/body/{self.drape_body_name}.stl'
+        ).rotate(np.pi / 2, 0., 0.).material(color='#000000').visible(self.ui_body_3d_switch.value)
+
+    async def change_drape_body(self, event):
+        body_name = event.value
+        if body_name == self.drape_body_name:
+            return
+        if self.drape_running or self.body_switching:
+            event.sender.set_value(self.drape_body_name)
+            return
+
+        self.body_switching = True
+        self.ui_pattern_body.disable()
+        self.ui_drape_body.disable()
+        self.ui_drape_button.disable()
+        try:
+            self.pattern_state.load_body_preset(body_name)
+            self.drape_body_name = body_name
+            self.ui_pattern_body.set_value(body_name)
+            self.ui_drape_body.set_value(body_name)
+            self.background_body_scale = 1 / self.pattern_state.body_params['height']
+            self.ui_body_outline.set_source(self.body_outline_source())
+
+            self.toggle_param_update_events(self.ui_active_body_refs)
+            try:
+                self.update_body_params_ui_state(self.ui_active_body_refs)
+            finally:
+                self.toggle_param_update_events(self.ui_active_body_refs)
+
+            self.clear_drape_preview()
+            self.pattern_state.clear_3d()
+            self.ui_body_3d.delete()
+            with self.ui_3d_scene:
+                self.ui_body_3d = self.create_preview_body()
+
+            await self.update_pattern_ui_state()
+        finally:
+            self.body_switching = False
+            self.ui_pattern_body.enable()
+            self.ui_drape_body.enable()
+            self.ui_drape_button.enable()
+
+    def clear_drape_preview(self):
+        self.ui_drape_status.set_visibility(False)
+        if self.ui_garment_3d is not None:
+            self.ui_garment_3d.delete()
+            self.ui_garment_3d = None
 
     # !SECTION
     # SECTION -- Other UI details
@@ -512,8 +570,9 @@ class GUIState:
                 param_dict[param] = new_value
             else:
                 param_dict[param]['v'] = new_value
-                self.pattern_state.is_in_3D = False   # Design param changes -> 3D model is not synced with the param
- 
+
+        self.pattern_state.is_in_3D = False
+
         try:
             if not self.pattern_state.is_slow_design(): 
                 # Quick update
@@ -562,10 +621,10 @@ class GUIState:
         # Update display
         if self.ui_pattern_display is not None:
 
-            if self.pattern_state.svg_filename:
+            preview = self.pattern_state.pattern_preview
+            if preview is not None:
                 # Re-align the canvas and body with the new pattern
-                p_bbox_size = self.pattern_state.svg_bbox_size
-                p_bbox = self.pattern_state.svg_bbox
+                svg, p_bbox_size, p_bbox = preview
 
                 # Margin calculations w.r.t. canvas size
                 # s.t. the pattern scales correctly
@@ -611,18 +670,13 @@ class GUIState:
                     # Remove body transforms if any were applied
                     self.ui_body_outline.classes(replace=self.body_outline_classes)
 
-                # New pattern image
-                self.ui_pattern_display.set_source(
-                    str(self.pattern_state.svg_path()) if self.pattern_state.svg_filename else '')
-                self.ui_pattern_display.classes(
-                        replace=f"""bg-transparent p-0 m-0
-                                absolute 
-                                left-[{m_left * 100}%]
-                                top-[{m_top * 100}%] 
-                                w-[{(1. - m_right - m_left) * 100}%]
-                                height-auto
-                        """)  
-                    
+                image_data = b64encode(svg.encode("utf-8")).decode("ascii")
+                self.ui_pattern_display.set_source(f"data:image/svg+xml;base64,{image_data}")
+                self.ui_pattern_display.style(replace=(
+                    f'position: absolute; left: {m_left * 100}%; top: {m_top * 100}%; '
+                    f'width: {(1 - m_right - m_left) * 100}%'
+                ))
+
             else:
                 # Restore default state
                 self.ui_pattern_display.set_source('')
@@ -655,20 +709,23 @@ class GUIState:
     async def update_3d_scene(self):
         """According the whatever pattern current state"""
 
-        print('INFO::Updating 3D...')
+        if self.drape_running or self.body_switching:
+            return
 
-        # Cleanup 
-        if self.ui_garment_3d is not None:
-            self.ui_garment_3d.delete()
-            self.ui_garment_3d = None
+        print('INFO::Updating 3D...')
+        self.clear_drape_preview()
         
-        if not self.pattern_state.svg_filename:
+        if self.pattern_state.pattern_preview is None:
             print('INFO::Current garment is empty, skipped 3D update')
             ui.notify('Current garment is empty. Chose a design to start simulating!')
             self.ui_body_3d.visible(True)
             self.ui_body_3d_switch.set_value(True)
             return
 
+        self.drape_running = True
+        self.ui_pattern_body.disable()
+        self.ui_drape_body.disable()
+        self.ui_drape_button.disable()
         try:
             # Display waiting spinner untill getting the result
             # NOTE Splashscreen solution to block users from modifying params while updating
@@ -678,7 +735,9 @@ class GUIState:
             # NOTE: Using threads for async call 
             # https://stackoverflow.com/questions/49822552/python-asyncio-typeerror-object-dict-cant-be-used-in-await-expression
             self.loop = asyncio.get_event_loop()
-            await self.loop.run_in_executor(self._async_executor, self._sync_update_3d)
+            await self.loop.run_in_executor(
+                self._async_executor, self._sync_update_3d, self.drape_body_name
+            )
 
             # Update ui
             # https://github.com/zauberzeug/nicegui/discussions/1269
@@ -688,8 +747,9 @@ class GUIState:
                             f'geo/{self.garm_3d_filename}', 
                         ).scale(0.01).rotate(np.pi / 2, 0., 0.)
             
-            # Show the result! =)
-            self.spin_dialog.close()
+            status = self.pattern_state.drape_status
+            self.ui_drape_status.set_text(status)
+            self.ui_drape_status.set_visibility(bool(status))
 
         except KeyboardInterrupt as e:
             raise e
@@ -697,7 +757,6 @@ class GUIState:
             traceback.print_exc()
             print(e)
             self.ui_3d_scene.set_visibility(True)
-            self.spin_dialog.close()  # If open
             ui.notify(
                 '3D draping requires GarmentCode’s Warp simulator. You can still edit and download 2D patterns.'
                 if isinstance(e, ModuleNotFoundError) and (e.name or '').split('.')[0] == 'warp'
@@ -706,12 +765,18 @@ class GUIState:
                 close_button=True,
                 position='center'
             )
-    
-    def _sync_update_3d(self):
-        """Update 3d model"""
+        finally:
+            self.spin_dialog.close()
+            self.drape_running = False
+            self.ui_pattern_body.enable()
+            self.ui_drape_body.enable()
+            self.ui_drape_button.enable()
+
+    def _sync_update_3d(self, body_name):
+        """Update the 3D model for the selected body."""
 
         # Run simulation
-        path, filename = self.pattern_state.drape_3d()
+        path, filename = self.pattern_state.drape_3d(body_name)
 
         # NOTE: The files will be available publically at the static point
         # However, we cannot do much about it, since it won't be available for the interface otherwise
@@ -750,6 +815,20 @@ class GUIState:
         await self.update_pattern_ui_state()
 
         self.toggle_param_update_events(self.ui_design_refs)
+
+    async def robe(self):
+        with Path('assets/design_params/robe.yaml').open() as file:
+            design = yaml.safe_load(file)['design']
+
+        self.toggle_param_update_events(self.ui_design_refs)
+        try:
+            self.pattern_state.restore_design(False)
+            self.pattern_state.set_new_design(design)
+            self.pattern_state.is_in_3D = False
+            self.update_design_params_ui_state(self.ui_design_refs, self.pattern_state.design_params)
+            await self.update_pattern_ui_state()
+        finally:
+            self.toggle_param_update_events(self.ui_design_refs)
 
     # !SECTION
 

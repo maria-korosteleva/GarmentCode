@@ -19,6 +19,8 @@ dist
 
 # custom settings -- to have customized local copy
 system.json
+.DS_Store
+
 
 # place to store render scenes
 **/data_generation/Scenes
