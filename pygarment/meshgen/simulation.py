@@ -97,7 +97,7 @@ def _run_frame_with_timeout(garment, frame_timeout, frame_num):
             else:
                 garment.run_frame()
 
-        elif platform.system() in ["Linux", "OSX"]:
+        elif platform.system() in ["Linux", "OSX", "Darwin"]:
             """https://code-maven.com/python-timeout"""
 
             def alarm_handler(signum, frame):
